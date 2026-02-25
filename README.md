@@ -5,14 +5,14 @@ Vibe coding workspace manager — one command to scaffold a project, launch Clau
 ## Install
 
 ```bash
-brew tap yourusername/tap
+brew tap attackonmorty/tap
 brew install vibe
 ```
 
 Or manually:
 
 ```bash
-curl -o /usr/local/bin/vibe https://raw.githubusercontent.com/yourusername/vibe/main/vibe
+curl -o /usr/local/bin/vibe https://raw.githubusercontent.com/attackonmorty/vibe/main/vibe
 chmod +x /usr/local/bin/vibe
 ```
 
