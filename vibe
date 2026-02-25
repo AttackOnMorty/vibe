@@ -1,0 +1,367 @@
+#!/bin/bash
+set -euo pipefail
+
+VIBE_PREFIX="vibe-"
+VIBE_CONFIG_DIR="$HOME/.vibe"
+VIBE_TEMPLATES="$VIBE_CONFIG_DIR/templates.conf"
+
+main() {
+  case "${1:-}" in
+    new)      cmd_new ;;
+    clone)    cmd_clone "${2:?url required}" ;;
+    template) shift; cmd_template "$@" ;;
+    stop)     shift; cmd_stop "$@" ;;
+    list)     cmd_list ;;
+    start)    cmd_start "${2:?project name required}" ;;
+    -h|--help) cmd_help ;;
+    "")    cmd_help ;;
+    *)     cmd_start "$1" ;;
+  esac
+}
+
+cmd_start() {
+  local project="$1"
+  local session="${VIBE_PREFIX}${project}"
+
+  # If session exists, check it still has both windows
+  if tmux has-session -t "$session" 2>/dev/null; then
+    local win_count
+    win_count=$(tmux list-windows -t "$session" | wc -l | tr -d ' ')
+    if [ "$win_count" -ge 2 ]; then
+      # Restart claude if idle
+      local claude_pane_cmd
+      claude_pane_cmd=$(tmux display-message -t "$session:0.0" -p '#{pane_current_command}' 2>/dev/null || true)
+      if [ "$claude_pane_cmd" = "bash" ] || [ "$claude_pane_cmd" = "zsh" ] || [ "$claude_pane_cmd" = "sh" ]; then
+        local claude_cmd="claude --continue"
+        tmux send-keys -t "$session:0.0" "$claude_cmd" Enter
+      fi
+
+      # Restart dev server if idle
+      local dev_pane_cmd
+      dev_pane_cmd=$(tmux display-message -t "$session:1.0" -p '#{pane_current_command}' 2>/dev/null || true)
+      if [ "$dev_pane_cmd" = "bash" ] || [ "$dev_pane_cmd" = "zsh" ] || [ "$dev_pane_cmd" = "sh" ]; then
+        local dev_cmd
+        dev_cmd=$(detect_dev_cmd "$project")
+        if [ "$dev_cmd" != "bash" ]; then
+          tmux send-keys -t "$session:1.0" "$dev_cmd" Enter
+        fi
+      fi
+      echo "🔄 Welcome back! Reattaching to $project..."
+      tmux select-window -t "$session:0"
+      tmux attach -t "$session"
+      return
+    fi
+    # A window was killed — tear down and recreate
+    tmux kill-session -t "$session" 2>/dev/null
+  fi
+
+  # Project must exist
+  if [ ! -d "$project" ]; then
+    echo "🤷 Can't find \"$project\". Try 'vibe new' to create it."
+    exit 1
+  fi
+
+  # Auto-install deps if needed
+  auto_install "$project"
+
+  local claude_cmd="claude --continue"
+
+  # Detect dev command
+  local dev_cmd
+  dev_cmd=$(detect_dev_cmd "$project")
+
+  # Create tmux session: window 0 = claude, window 1 = dev server
+  tmux new-session -d -s "$session" -c "$(pwd)/$project"
+  tmux send-keys -t "$session:0" "$claude_cmd" Enter
+  tmux new-window -t "$session" -c "$(pwd)/$project"
+  tmux send-keys -t "$session:1" "$dev_cmd" Enter
+  tmux select-window -t "$session:0"
+  tmux attach -t "$session"
+}
+
+cmd_stop() {
+  if [ "${1:-}" = "--all" ]; then
+    local sessions
+    sessions=$(tmux list-sessions -F '#{session_name}' 2>/dev/null | grep "^${VIBE_PREFIX}" || true)
+    if [ -z "$sessions" ]; then
+      echo "😴 No vibes running."
+      return
+    fi
+    echo "$sessions" | while read -r s; do
+      tmux kill-session -t "$s" 2>/dev/null
+      echo "  💀 ${s#"$VIBE_PREFIX"}"
+    done
+    echo "🧹 All vibes cleared!"
+    return
+  fi
+
+  local name="${1:?project name required}"
+  local session="${VIBE_PREFIX}${name}"
+  if tmux kill-session -t "$session" 2>/dev/null; then
+    echo "💀 Killed $name. RIP."
+  else
+    echo "🤷 No vibe named \"$name\" running."
+  fi
+}
+
+cmd_list() {
+  local sessions
+  sessions=$(tmux list-sessions -F '#{session_name}' 2>/dev/null | grep "^${VIBE_PREFIX}" | sed "s/^${VIBE_PREFIX}//" || true)
+  if [ -z "$sessions" ]; then
+    echo "😴 No vibes running. Start one with 'vibe <project>'."
+  else
+    echo "🎧 Vibing right now:"
+    echo "$sessions" | while read -r name; do
+      echo "  ⚡ $name"
+    done
+  fi
+}
+
+cmd_help() {
+  cat <<'EOF'
+⚡ vibe — your coding DJ booth
+
+🎵 Commands:
+  vibe new                              ✨ Scaffold a fresh project
+  vibe clone <url>                      📥 Clone a repo & jump in
+  vibe <project>                        🚀 Start or rejoin a session
+  vibe stop <project>                   💀 Kill a session
+  vibe stop --all                       🧹 Kill all sessions
+  vibe list                             🎧 Show what's vibing
+
+🎨 Templates:
+  vibe template add <name> -- <cmd>     Save a custom template
+  vibe template list                    Show saved templates
+  vibe template rename <old> <new>      Rename a template
+  vibe template remove <name>           Remove a template
+
+🔀 Tmux shortcuts:
+  Ctrl+B D       😴 Detach (session keeps vibing)
+  Ctrl+B N       🔄 Switch between Claude & dev server
+EOF
+}
+
+auto_install() {
+  local dir="$1"
+  [ -d "$dir/node_modules" ] && return
+  [ ! -f "$dir/package.json" ] && return
+  local runner
+  runner=$(detect_pkg_runner "$dir")
+  echo "📦 Installing dependencies with $runner..."
+  (cd "$dir" && "$runner" install)
+}
+
+detect_pkg_runner() {
+  local dir="$1"
+  if [ -f "$dir/bun.lockb" ] || [ -f "$dir/bun.lock" ]; then
+    echo "bun"
+  elif [ -f "$dir/pnpm-lock.yaml" ]; then
+    echo "pnpm"
+  elif [ -f "$dir/yarn.lock" ]; then
+    echo "yarn"
+  else
+    echo "npm"
+  fi
+}
+
+detect_dev_cmd() {
+  local dir="$1"
+  local runner
+  runner=$(detect_pkg_runner "$dir")
+
+  # Check package.json scripts for dev, start, serve (in order)
+  if [ -f "$dir/package.json" ]; then
+    for script in dev start serve; do
+      if grep -q "\"$script\"" "$dir/package.json"; then
+        if [ "$runner" = "npm" ]; then
+          echo "npm run $script"
+        else
+          echo "$runner $script"
+        fi
+        return
+      fi
+    done
+  fi
+
+  # No script found — just open a shell
+  echo "bash"
+}
+
+SELECTED_OPTION=0
+
+select_option() {
+  local options=("$@")
+  local selected=0
+  local count=${#options[@]}
+
+  # Hide cursor
+  tput civis
+  trap 'tput cnorm' EXIT
+
+  # Print initial menu
+  for i in "${!options[@]}"; do
+    if [ "$i" -eq "$selected" ]; then
+      echo -e "  \033[36m❯ ${options[$i]}\033[0m"
+    else
+      echo "    ${options[$i]}"
+    fi
+  done
+
+  while true; do
+    # Read keypress
+    IFS= read -rsn1 key
+    if [[ "$key" == $'\x1b' ]]; then
+      read -rsn2 key
+      case "$key" in
+        '[A') ((selected > 0)) && ((selected--)) || true ;;   # Up
+        '[B') ((selected < count - 1)) && ((selected++)) || true ;;   # Down
+      esac
+    elif [[ "$key" == "" ]]; then
+      # Enter pressed
+      tput cnorm
+      echo ""
+      SELECTED_OPTION="$selected"
+      return 0
+    fi
+
+    # Redraw menu
+    tput cuu "$count"
+    for i in "${!options[@]}"; do
+      tput el
+      if [ "$i" -eq "$selected" ]; then
+        echo -e "  \033[36m❯ ${options[$i]}\033[0m"
+      else
+        echo "    ${options[$i]}"
+      fi
+    done
+  done
+}
+
+cmd_clone() {
+  local url="$1"
+  local repo_name
+  repo_name=$(basename "$url" .git)
+
+  if [ -d "$repo_name" ]; then
+    echo "📁 \"$repo_name\" already exists. Just run 'vibe $repo_name'."
+    exit 1
+  fi
+
+  git clone "$url"
+  auto_install "$repo_name"
+
+  echo ""
+  echo "🚀 Cloned! Launching $repo_name..."
+  cmd_start "$repo_name"
+}
+
+cmd_new() {
+  # Build options: built-in + custom templates + Cancel
+  local names=("Next.js + shadcn")
+  local cmds=("pnpm dlx shadcn@latest init -t next")
+
+  if [ -f "$VIBE_TEMPLATES" ]; then
+    while IFS='|' read -r name cmd; do
+      [ -z "$name" ] && continue
+      names+=("$name")
+      cmds+=("$cmd")
+    done < "$VIBE_TEMPLATES"
+  fi
+
+  names+=("Cancel")
+
+  echo "✨ Pick your vibe:"
+  echo ""
+  select_option "${names[@]}"
+  local choice="$SELECTED_OPTION"
+
+  # Cancel is the last option
+  if [ "$choice" -eq $(( ${#names[@]} - 1 )) ]; then
+    echo "👋 Maybe next time."
+    exit 0
+  fi
+
+  local selected_cmd="${cmds[$choice]}"
+
+  local dirs_before
+  dirs_before=$(ls -d */ 2>/dev/null || true)
+  eval "$selected_cmd"
+  local dirs_after
+  dirs_after=$(ls -d */ 2>/dev/null || true)
+  local new_dir
+  new_dir=$(comm -13 <(echo "$dirs_before") <(echo "$dirs_after") | head -1 | sed 's/\/$//')
+  if [ -n "$new_dir" ]; then
+    echo ""
+    echo "🚀 Let's go! Launching $new_dir..."
+    cmd_start "$new_dir"
+  fi
+}
+
+cmd_template() {
+  case "${1:-}" in
+    add)
+      shift
+      local name=""
+      local cmd=""
+      # Parse: template add <name> -- <command...>
+      while [ $# -gt 0 ]; do
+        if [ "$1" = "--" ]; then
+          shift
+          # Preserve each argument with shell quoting
+          cmd=$(printf '%q ' "$@")
+          cmd="${cmd% }"
+          break
+        fi
+        name="$1"
+        shift
+      done
+      if [ -z "$name" ] || [ -z "$cmd" ]; then
+        echo "Usage: vibe template add <name> -- <command...>"
+        exit 1
+      fi
+      mkdir -p "$VIBE_CONFIG_DIR"
+      echo "${name}|${cmd}" >> "$VIBE_TEMPLATES"
+      echo "✅ Template \"$name\" saved!"
+      ;;
+    list)
+      if [ ! -f "$VIBE_TEMPLATES" ] || [ ! -s "$VIBE_TEMPLATES" ]; then
+        echo "📭 No custom templates yet. Add one with 'vibe template add'."
+        return
+      fi
+      echo "🎨 Your templates:"
+      while IFS='|' read -r name cmd; do
+        [ -z "$name" ] && continue
+        echo "  $name → $cmd"
+      done < "$VIBE_TEMPLATES"
+      ;;
+    remove)
+      local name="${2:?template name required}"
+      if [ ! -f "$VIBE_TEMPLATES" ]; then
+        echo "No template: $name"
+        return
+      fi
+      local tmp="${VIBE_TEMPLATES}.tmp"
+      grep -v "^${name}|" "$VIBE_TEMPLATES" > "$tmp" || true
+      mv "$tmp" "$VIBE_TEMPLATES"
+      echo "🗑️  Template \"$name\" gone!"
+      ;;
+    rename)
+      local old_name="${2:?old name required}"
+      local new_name="${3:?new name required}"
+      if [ ! -f "$VIBE_TEMPLATES" ] || ! grep -q "^${old_name}|" "$VIBE_TEMPLATES"; then
+        echo "No template: $old_name"
+        return
+      fi
+      local tmp="${VIBE_TEMPLATES}.tmp"
+      sed "s/^${old_name}|/${new_name}|/" "$VIBE_TEMPLATES" > "$tmp"
+      mv "$tmp" "$VIBE_TEMPLATES"
+      echo "✏️  Renamed \"$old_name\" → \"$new_name\""
+      ;;
+    *)
+      echo "Usage: vibe template <add|list|remove|rename>"
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
