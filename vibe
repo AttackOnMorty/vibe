@@ -4,13 +4,14 @@ set -euo pipefail
 VIBE_PREFIX="vibe-"
 VIBE_CONFIG_DIR="$HOME/.vibe"
 VIBE_TEMPLATES="$VIBE_CONFIG_DIR/templates.conf"
+CLAUDE_DETECT_PROMPT="Look at this project and determine the dev server command. Reply with ONLY the bare shell command to start the dev server (e.g. npm run dev, python manage.py runserver, cargo run). No backticks, no quotes, no explanation. If this project has no dev server or is not runnable, reply with exactly: none"
 
 main() {
   case "${1:-}" in
     new)      cmd_new ;;
     clone)    cmd_clone "${2:?url required}" ;;
     template) shift; cmd_template "$@" ;;
-    stop)     shift; cmd_stop "$@" ;;
+    kill)     shift; cmd_kill "$@" ;;
     list)     cmd_list ;;
     start)    cmd_start "${2:?project name required}" ;;
     -h|--help) cmd_help ;;
@@ -32,7 +33,7 @@ cmd_start() {
       local claude_pane_cmd
       claude_pane_cmd=$(tmux display-message -t "$session:0.0" -p '#{pane_current_command}' 2>/dev/null || true)
       if [ "$claude_pane_cmd" = "bash" ] || [ "$claude_pane_cmd" = "zsh" ] || [ "$claude_pane_cmd" = "sh" ]; then
-        local claude_cmd="claude --continue"
+        local claude_cmd="claude --continue || claude"
         tmux send-keys -t "$session:0.0" "$claude_cmd" Enter
       fi
 
@@ -42,8 +43,10 @@ cmd_start() {
       if [ "$dev_pane_cmd" = "bash" ] || [ "$dev_pane_cmd" = "zsh" ] || [ "$dev_pane_cmd" = "sh" ]; then
         local dev_cmd
         dev_cmd=$(detect_dev_cmd "$project")
-        if [ "$dev_cmd" != "bash" ]; then
+        if [ -n "$dev_cmd" ]; then
           tmux send-keys -t "$session:1.0" "$dev_cmd" Enter
+        else
+          send_claude_detect "$session:1.0"
         fi
       fi
       echo "🔄 Welcome back! Reattaching to $project..."
@@ -64,9 +67,9 @@ cmd_start() {
   # Auto-install deps if needed
   auto_install "$project"
 
-  local claude_cmd="claude --continue"
+  local claude_cmd="claude --continue || claude"
 
-  # Detect dev command
+  # Detect dev command (fast path only — Claude fallback happens inside window 1)
   local dev_cmd
   dev_cmd=$(detect_dev_cmd "$project")
 
@@ -74,12 +77,17 @@ cmd_start() {
   tmux new-session -d -s "$session" -c "$(pwd)/$project"
   tmux send-keys -t "$session:0" "$claude_cmd" Enter
   tmux new-window -t "$session" -c "$(pwd)/$project"
-  tmux send-keys -t "$session:1" "$dev_cmd" Enter
+  if [ -n "$dev_cmd" ]; then
+    tmux send-keys -t "$session:1" "$dev_cmd" Enter
+  else
+    # Ask Claude to detect and run the dev command inside window 1
+    send_claude_detect "$session:1"
+  fi
   tmux select-window -t "$session:0"
   tmux attach -t "$session"
 }
 
-cmd_stop() {
+cmd_kill() {
   if [ "${1:-}" = "--all" ]; then
     local sessions
     sessions=$(tmux list-sessions -F '#{session_name}' 2>/dev/null | grep "^${VIBE_PREFIX}" || true)
@@ -125,12 +133,12 @@ cmd_help() {
   vibe new                              ✨ Scaffold a fresh project
   vibe clone <url>                      📥 Clone a repo & jump in
   vibe <project>                        🚀 Start or rejoin a session
-  vibe stop <project>                   💀 Kill a session
-  vibe stop --all                       🧹 Kill all sessions
+  vibe kill <project>                   💀 Kill a session
+  vibe kill --all                       🧹 Kill all sessions
   vibe list                             🎧 Show what's vibing
 
 🎨 Templates:
-  vibe template add <name> -- <cmd>     Save a custom template
+  vibe template add <name> -- <cmd>     Save a custom template (use {} for project name)
   vibe template list                    Show saved templates
   vibe template rename <old> <new>      Rename a template
   vibe template remove <name>           Remove a template
@@ -183,9 +191,16 @@ detect_dev_cmd() {
     done
   fi
 
-  # No script found — just open a shell
-  echo "bash"
+  # No script found
+  echo ""
 }
+
+send_claude_detect() {
+  local target="$1"
+  tmux send-keys -t "$target" \
+    "echo '🤔 Asking Claude for dev command...' && DEV_CMD=\$(env -u CLAUDECODE claude --print \"$CLAUDE_DETECT_PROMPT\" 2>/dev/null | head -1 | sed 's/\`//g' | xargs) && if [ -n \"\$DEV_CMD\" ] && [ \"\$DEV_CMD\" != \"none\" ]; then echo \"🚀 Running: \$DEV_CMD\" && eval \"\$DEV_CMD\"; else echo '😴 No dev command found.'; fi" Enter
+}
+
 
 SELECTED_OPTION=0
 
@@ -283,6 +298,17 @@ cmd_new() {
 
   local selected_cmd="${cmds[$choice]}"
 
+  # If template has {} placeholder, ask for project name and substitute
+  if [[ "$selected_cmd" == *"{}"* ]]; then
+    echo -n "📝 Project name: "
+    read -r project_name
+    if [ -z "$project_name" ]; then
+      echo "🤷 No name given. Bailing."
+      exit 1
+    fi
+    selected_cmd="${selected_cmd//\{\}/$project_name}"
+  fi
+
   local dirs_before
   dirs_before=$(ls -d */ 2>/dev/null || true)
   eval "$selected_cmd"
@@ -307,9 +333,7 @@ cmd_template() {
       while [ $# -gt 0 ]; do
         if [ "$1" = "--" ]; then
           shift
-          # Preserve each argument with shell quoting
-          cmd=$(printf '%q ' "$@")
-          cmd="${cmd% }"
+          cmd="$*"
           break
         fi
         name="$1"
